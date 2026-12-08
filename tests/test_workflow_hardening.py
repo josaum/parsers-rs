@@ -605,15 +605,29 @@ MPL_CRATES = {"cssparser", "cssparser-macros", "dtoa-short", "selectors"}
 COPYLEFT = re.compile(r"(?:A|L)?GPL|SSPL|EUPL|OSL|CC-BY-SA|CDDL|EPL|MPL")
 
 
+# Advisories the owner accepted because no fixed release exists. Adding one
+# is a reviewed change to this set, never only to deny.toml.
+ACCEPTED_ADVISORIES = {
+    # chrono unmaintained (2026-12-08): arrow, calamine and six workspace
+    # crates depend on it and no fixed release exists.
+    "RUSTSEC-2026-0543",
+}
+
+
 def assert_deny_policy(policy: str) -> None:
     """deny.toml refuses advisories, unknown licences and unknown sources."""
     config = tomllib.loads(policy)
     assert config["graph"] == {"all-features": True}, "optional dependencies must be checked too"
 
     advisories = config["advisories"]
-    # No advisory is waved through, and neither a yanked, an unmaintained nor
-    # an unsound crate is, wherever it sits in the graph.
-    assert advisories.get("ignore", []) == [], "deny.toml ignores an advisory"
+    # No advisory is waved through except the ones the owner accepted, each
+    # with a stated reason, and neither a yanked, an unmaintained nor an
+    # unsound crate is, wherever it sits in the graph.
+    ignored = advisories.get("ignore", [])
+    assert all(isinstance(entry, dict) and entry.get("reason") for entry in ignored), (
+        "every ignored advisory states its reason"
+    )
+    assert {entry["id"] for entry in ignored} <= ACCEPTED_ADVISORIES, "deny.toml ignores an advisory"
     assert advisories.get("yanked") == "deny"
     assert advisories.get("unmaintained") == "all"
     assert advisories.get("unsound") == "all"
@@ -1380,7 +1394,13 @@ ELAN_RUN = '          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-too
         (assert_deny_policy, ROOT / DENY_CONFIG, "allow-git = []", 'allow-git = ["https://github.com/example/fork"]'),
         (assert_deny_policy, ROOT / DENY_CONFIG, '  "Apache-2.0",\n', '  "Apache-2.0",\n  "GPL-3.0-only",\n'),
         (assert_deny_policy, ROOT / DENY_CONFIG, '  "Apache-2.0",\n', '  "Apache-2.0",\n  "MPL-2.0",\n'),
-        (assert_deny_policy, ROOT / DENY_CONFIG, "ignore = []", 'ignore = ["RUSTSEC-2026-0001"]'),
+        (assert_deny_policy, ROOT / DENY_CONFIG, '{ id = "RUSTSEC-2026-0543"', '{ id = "RUSTSEC-2026-0001"'),
+        (
+            assert_deny_policy,
+            ROOT / DENY_CONFIG,
+            ', reason = "chrono unmaintained; no fixed release; required by arrow and calamine"',
+            "",
+        ),
         (assert_deny_policy, ROOT / DENY_CONFIG, 'yanked = "deny"', 'yanked = "warn"'),
         (assert_deny_policy, ROOT / DENY_CONFIG, 'unmaintained = "all"', 'unmaintained = "none"'),
         (assert_deny_policy, ROOT / DENY_CONFIG, 'unmaintained = "all"\n', ""),

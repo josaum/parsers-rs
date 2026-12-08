@@ -9,7 +9,9 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import struct
 import threading
+import zlib
 from pathlib import Path
 
 import pytest
@@ -36,8 +38,101 @@ def pdf(objects: dict) -> bytes:
     return bytes(out)
 
 
-def stream(dictionary: str, body: str) -> bytes:
-    return f"<< {dictionary} /Length {len(body)} >>\nstream\n{body}\nendstream".encode()
+def stream(dictionary: str, body: str | bytes) -> bytes:
+    payload = body.encode() if isinstance(body, str) else body
+    return (
+        f"<< {dictionary} /Length {len(payload)} >>\nstream\n".encode()
+        + payload
+        + b"\nendstream"
+    )
+
+
+def _ttf_cmap_format4(ttf_bytes: bytes) -> dict[int, int]:
+    """Read Unicode codepoint -> glyph ID from a TrueType format 4 cmap."""
+    _, num_tables = struct.unpack_from(">IH", ttf_bytes, 0)
+    cmap_off = None
+    for idx in range(num_tables):
+        tag, _, offset, _ = struct.unpack_from(">4sIII", ttf_bytes, 12 + idx * 16)
+        if tag == b"cmap":
+            cmap_off = offset
+            break
+    assert cmap_off is not None, "font fixture missing cmap table"
+    _, num_subtables = struct.unpack_from(">HH", ttf_bytes, cmap_off)
+    for idx in range(num_subtables):
+        _, _, sub_off = struct.unpack_from(">HHI", ttf_bytes, cmap_off + 4 + idx * 8)
+        sub = cmap_off + sub_off
+        if struct.unpack_from(">H", ttf_bytes, sub)[0] != 4:
+            continue
+        _, _, _, seg_x2 = struct.unpack_from(">HHHH", ttf_bytes, sub)
+        seg_count = seg_x2 // 2
+        base = sub + 14
+        end_codes = struct.unpack_from(f">{seg_count}H", ttf_bytes, base)
+        start_codes = struct.unpack_from(f">{seg_count}H", ttf_bytes, base + seg_x2 + 2)
+        id_deltas = struct.unpack_from(f">{seg_count}h", ttf_bytes, base + 2 * seg_x2 + 2)
+        id_range_offs = struct.unpack_from(f">{seg_count}H", ttf_bytes, base + 3 * seg_x2 + 2)
+        mapping: dict[int, int] = {}
+        for s in range(seg_count):
+            sc, ec, delta, roff = start_codes[s], end_codes[s], id_deltas[s], id_range_offs[s]
+            if sc == 0xFFFF:
+                continue
+            for cp in range(sc, ec + 1):
+                if roff == 0:
+                    gid = (cp + delta) & 0xFFFF
+                else:
+                    loc = base + 3 * seg_x2 + 2 + s * 2 + roff + (cp - sc) * 2
+                    gid = struct.unpack_from(">H", ttf_bytes, loc)[0]
+                    if gid != 0:
+                        gid = (gid + delta) & 0xFFFF
+                mapping[cp] = gid
+        return mapping
+    raise AssertionError("font fixture missing format 4 cmap subtable")
+
+
+def type0_and_helvetica_pdf() -> bytes:
+    """Two-page PDF: page 0 uses Type0 Identity-H without /ToUnicode; page 1 uses Helvetica."""
+    font_path = (
+        Path(__file__).resolve().parents[2]
+        / "pdf-fast-core"
+        / "tests"
+        / "fixtures"
+        / "DejaVuSans-subset.ttf"
+    )
+    ttf_bytes = font_path.read_bytes()
+    cmap = _ttf_cmap_format4(ttf_bytes)
+    hex_gids = "".join(f"{cmap[ord(ch)]:04X}" for ch in "ABC")
+
+    return pdf(
+        {
+            1: b"<< /Type /Catalog /Pages 2 0 R >>",
+            2: b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+            3: (
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R "
+                b"/Resources << /Font << /F0 7 0 R >> >> >>"
+            ),
+            4: stream("", f"BT /F0 24 Tf 20 100 Td <{hex_gids}> Tj ET"),
+            5: (
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 6 0 R "
+                b"/Resources << /Font << /F1 11 0 R >> >> >>"
+            ),
+            6: stream("", "BT /F1 24 Tf 20 100 Td (Second page Helvetica) Tj ET"),
+            7: (
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /DejaVuSans "
+                b"/Encoding /Identity-H /DescendantFonts [8 0 R] >>"
+            ),
+            8: (
+                b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans "
+                b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+                b"/FontDescriptor 9 0 R /DW 684 /CIDToGIDMap /Identity >>"
+            ),
+            9: (
+                b"<< /Type /FontDescriptor /FontName /DejaVuSans /Flags 32 "
+                b"/FontBBox [-1021 -463 1793 1232] /ItalicAngle 0 /Ascent 1556 "
+                b"/Descent -492 /CapHeight 1493 /StemV 80 /FontFile2 10 0 R >>"
+            ),
+            10: stream(f"/Length1 {len(ttf_bytes)}", ttf_bytes),
+            11: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        }
+    )
 
 
 def text_pdf(first: str = "Hello PDF", second: str = "Second page") -> bytes:
@@ -280,6 +375,120 @@ def test_pdf_scanner_methods_round_trip(pdf_path: str) -> None:
         "vector_glyph_descriptor_lines",
     ):
         assert getattr(scanner, method)() is not None
+
+
+def test_pdf_scanner_from_bytes_matches_path_and_produces_identical_pngs(
+    tmp_path: Path,
+) -> None:
+    data = type0_and_helvetica_pdf()
+    path = tmp_path / "type0_and_helvetica.pdf"
+    path.write_bytes(data)
+
+    by_path = MODULE.PdfScanner(str(path))
+    by_bytes = MODULE.PdfScanner.from_bytes(data)
+
+    assert by_bytes.path == ""
+    assert len(by_bytes) == len(by_path) == 2
+    assert by_bytes.page_count == by_path.page_count == 2
+    assert [
+        (d.page_index, d.width, d.height, d.rotate) for d in by_bytes.page_dimensions()
+    ] == [
+        (d.page_index, d.width, d.height, d.rotate) for d in by_path.page_dimensions()
+    ]
+    assert by_bytes.page_text_line_boxes(0) == by_path.page_text_line_boxes(0)
+    assert by_bytes.full_text()[0] == by_path.full_text()[0]
+
+    for page_index in range(2):
+        png_path = by_path.page_rasterized_png(page_index, 200.0)
+        png_bytes = by_bytes.page_rasterized_png(page_index, 200.0)
+        assert png_bytes is not None
+        assert bytes(png_bytes).startswith(b"\x89PNG\r\n\x1a\n")
+        assert png_bytes == png_path
+
+        interp_path = by_path.page_rasterized_png_interpreted(page_index, 200.0)
+        interp_bytes = by_bytes.page_rasterized_png_interpreted(page_index, 200.0)
+        assert interp_bytes is not None
+        assert bytes(interp_bytes).startswith(b"\x89PNG\r\n\x1a\n")
+        assert interp_bytes == interp_path
+
+
+def test_pdf_scanner_from_bytes_handles_garbage_and_hostile_input() -> None:
+    with pytest.raises(TypeError):
+        MODULE.PdfScanner.from_bytes("not bytes")
+
+    # Over-budget FlateDecode stream raises directly in from_bytes rather than panicking.
+    compressor = zlib.compressobj(level=1)
+    chunk = b"\x00" * (1024 * 1024)
+    bomb = b"".join(compressor.compress(chunk) for _ in range(129)) + compressor.flush()
+    over_budget_pdf = pdf({1: stream("/Filter /FlateDecode", bomb)})
+    with pytest.raises(RuntimeError, match="max_decoded_stream_len"):
+        MODULE.PdfScanner.from_bytes(over_budget_pdf)
+
+    # Plain non-PDF garbage parses leniently as a 0-page document (matching PdfScanner(path))
+    # and raises on page access without panicking.
+    for garbage in (b"not a pdf", b"\x00\xff\xfe\xfd", b"%PDF-1.7\n1 0 obj\n<< /Broken"):
+        scanner = MODULE.PdfScanner.from_bytes(garbage)
+        assert scanner.page_count == 0
+        with pytest.raises(RuntimeError):
+            scanner.page_rasterized_png(0, 200.0)
+        with pytest.raises(ValueError):
+            scanner.page_text_diagnostics(0)
+
+    # Self-drawing form XObject is refused cleanly when rendered from bytes.
+    loop_scanner = MODULE.PdfScanner.from_bytes(self_drawing_form_pdf())
+    with pytest.raises(Exception, match="interpreted render refused"):
+        loop_scanner.page_rasterized_png_interpreted(0, 72.0)
+    with pytest.raises(Exception):
+        loop_scanner.page_rasterized_png(0, 72.0)
+
+
+def test_per_page_text_diagnostics_sum_to_document_totals() -> None:
+    fields = (
+        "pages",
+        "runs",
+        "chars",
+        "fallback_chars",
+        "via_to_unicode",
+        "via_type0",
+        "via_differences",
+        "via_named",
+        "via_standard",
+        "via_raw_byte",
+    )
+    for data in (text_pdf("First page", "Second page"), type0_and_helvetica_pdf()):
+        scanner = MODULE.PdfScanner.from_bytes(data)
+        per_page = [scanner.page_text_diagnostics(i) for i in range(scanner.page_count)]
+        assert all(isinstance(d, MODULE.FullTextDiagnostics) and d.pages == 1 for d in per_page)
+
+        _, doc_diag_scanner = scanner.full_text()
+        _, doc_diag_bytes = MODULE.parse_pdf_text_bytes(data, return_diagnostics=True)
+
+        for field in fields:
+            total = sum(getattr(d, field) for d in per_page)
+            assert total == getattr(doc_diag_scanner, field), field
+            assert total == getattr(doc_diag_bytes, field), field
+
+        with pytest.raises(ValueError):
+            scanner.page_text_diagnostics(scanner.page_count)
+        with pytest.raises((OverflowError, TypeError)):
+            scanner.page_text_diagnostics(-1)
+
+
+def test_type0_identity_h_without_tounicode_reports_via_type0_on_that_page_only() -> None:
+    scanner = MODULE.PdfScanner.from_bytes(type0_and_helvetica_pdf())
+    assert scanner.page_count == 2
+
+    page0 = scanner.page_text_diagnostics(0)
+    page1 = scanner.page_text_diagnostics(1)
+
+    assert page0.pages == 1
+    assert page0.via_type0 >= 1
+    assert page0.via_standard == 0
+    assert page0.via_to_unicode == 0
+
+    assert page1.pages == 1
+    assert page1.via_type0 == 0
+    assert page1.via_standard >= 1
 
 
 def test_pdf_scanner_capsules_import_into_pyarrow(pdf_path: str) -> None:

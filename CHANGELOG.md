@@ -4,6 +4,31 @@ Changes a consumer of the wheels, Node packages, crates or Flight servers
 can observe. Each release also has generated notes listing every pull
 request.
 
+## v2026.12.08
+
+`pdf_fast` 0.2.12 and `xlsx_fast` 0.2.13 (core, Python and Node for each). Every
+binary is rebuilt with patched dependencies.
+
+### Security
+
+- `calamine` 0.39.0 (RUSTSEC-2026-0628): crafted `.xls`, `.xlsb` and
+  `.ods` files no longer panic or allocate without bound. `xlsx_fast` moves to
+  0.2.13 because such files now return errors.
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and `url` 2.5.9
+  (RUSTSEC-2026-0592).
+- `pin-project-lite` 0.2.19 replaces 0.2.17, which its author yanked.
+
+### Added
+
+- `PdfScanner.from_bytes(data)` opens a document from bytes with the same
+  options as `PdfScanner(path)`, so every scanner method (page count,
+  rendering, line boxes, text) works without writing the document to disk.
+- `PdfScanner.page_text_diagnostics(page)` returns the `FullTextDiagnostics`
+  counters for one page. They are computed by the same accumulator as the
+  document totals, so per-page counts sum to them, and a caller can find the
+  pages whose text was decoded without a Unicode map (for example a Type0
+  `Identity-H` font with no `/ToUnicode`) before deciding to OCR them.
+
 ## v2026.11.16
 
 Integrates the parser and crawler work with the current main branch. Existing

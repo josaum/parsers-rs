@@ -104,6 +104,33 @@ impl PdfScanner {
         })
     }
 
+    /// Build a scanner directly from in-memory PDF bytes without touching disk.
+    ///
+    /// Uses the same parse options as ``PdfScanner(path)`` so every method
+    /// (``page_count``, ``page_rasterized_png``, ``page_rasterized_png_interpreted``,
+    /// ``page_text_line_boxes``, ``page_text_diagnostics``, ...) behaves identically.
+    #[staticmethod]
+    fn from_bytes(py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<Self> {
+        let options = default_parse_options();
+        let slice = data.as_bytes();
+        ensure_pdf_source_within_limit(slice.len(), options.max_document_bytes)
+            .map_err(PyValueError::new_err)?;
+        let bytes = slice.to_vec();
+        let (doc, page_dimensions) = py.detach(move || -> PyResult<_> {
+            let doc = PdfDocument::from_bytes(bytes, options).map_err(to_py_err)?;
+            let page_dimensions = collect_page_dimensions(&doc);
+            Ok((doc, page_dimensions))
+        })?;
+        let page_dimensions = Arc::new(page_dimensions);
+        let page_count = page_dimensions.len();
+        Ok(Self {
+            path: String::new(),
+            doc: Arc::new(doc),
+            page_count,
+            page_dimensions,
+        })
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "PdfScanner(path={:?}, page_count={})",
@@ -695,6 +722,19 @@ impl PdfScanner {
         let doc = Arc::clone(&self.doc);
         py.detach(move || compute_full_text(&doc, reading_order))
     }
+
+    /// Per-page text-decoding counters (same fields as ``FullTextDiagnostics``,
+    /// with ``pages == 1``) for deciding which pages need OCR.
+    fn page_text_diagnostics(
+        &self,
+        py: Python<'_>,
+        page_index: usize,
+    ) -> PyResult<FullTextDiagnostics> {
+        let doc = Arc::clone(&self.doc);
+        py.detach(move || {
+            compute_page_text_diagnostics(&doc, page_index).map_err(PyValueError::new_err)
+        })
+    }
 }
 
 /// Page count above which full_text fans out across rayon threads. Below it,
@@ -882,6 +922,46 @@ fn ordered_run_indices(
     }
 }
 
+/// Accumulate decoding-path and character counters for a page's semantic runs.
+///
+/// Shared by [`emit_page_text`] and [`compute_page_text_diagnostics`] so per-page
+/// counts always sum identically to whole-document `FullTextDiagnostics`.
+fn accumulate_run_diagnostics(runs: &[pdf_fast_core::PdfTextRun], diag: &mut FullTextDiagnostics) {
+    diag.runs += runs.len();
+    for run in runs {
+        diag.chars += run.text.chars().count();
+        diag.fallback_chars += run.cmap_fallback_chars as usize;
+        match run.decoding_path {
+            pdf_fast_core::DecodingPath::ToUnicodeCMap => diag.via_to_unicode += 1,
+            pdf_fast_core::DecodingPath::Type0Utf16Be => diag.via_type0 += 1,
+            pdf_fast_core::DecodingPath::EncodingDifferences => diag.via_differences += 1,
+            pdf_fast_core::DecodingPath::EncodingNamed => diag.via_named += 1,
+            pdf_fast_core::DecodingPath::StandardImplicit => diag.via_standard += 1,
+            pdf_fast_core::DecodingPath::RawByteFallback => diag.via_raw_byte += 1,
+        }
+    }
+}
+
+/// Compute decoding diagnostics for one page without constructing Python objects,
+/// so Rust unit tests can exercise it directly.
+fn compute_page_text_diagnostics(
+    doc: &PdfDocument,
+    page_index: usize,
+) -> Result<FullTextDiagnostics, String> {
+    let pages = doc.pages();
+    let page = pages
+        .iter()
+        .find(|p| p.page_index == page_index)
+        .ok_or_else(|| format!("page index {page_index} out of bounds"))?;
+    let runs = doc.semantic_text_runs_for_page(page);
+    let mut diag = FullTextDiagnostics {
+        pages: 1,
+        ..Default::default()
+    };
+    accumulate_run_diagnostics(&runs, &mut diag);
+    Ok(diag)
+}
+
 /// Emit ONE page's text into `buf` and accumulate its diagnostics.
 fn emit_page_text(
     doc: &PdfDocument,
@@ -892,7 +972,7 @@ fn emit_page_text(
 ) {
     {
         let runs = doc.semantic_text_runs_for_page(page);
-        diag.runs += runs.len();
+        accumulate_run_diagnostics(&runs, diag);
 
         let run_order: Vec<usize> = ordered_run_indices(doc, &runs, reading_order);
 
@@ -920,16 +1000,6 @@ fn emit_page_text(
 
         for &__order_idx in &run_order {
             let run = &runs[__order_idx];
-            diag.chars += run.text.chars().count();
-            diag.fallback_chars += run.cmap_fallback_chars as usize;
-            match run.decoding_path {
-                pdf_fast_core::DecodingPath::ToUnicodeCMap => diag.via_to_unicode += 1,
-                pdf_fast_core::DecodingPath::Type0Utf16Be => diag.via_type0 += 1,
-                pdf_fast_core::DecodingPath::EncodingDifferences => diag.via_differences += 1,
-                pdf_fast_core::DecodingPath::EncodingNamed => diag.via_named += 1,
-                pdf_fast_core::DecodingPath::StandardImplicit => diag.via_standard += 1,
-                pdf_fast_core::DecodingPath::RawByteFallback => diag.via_raw_byte += 1,
-            }
             if run.text.is_empty() {
                 continue;
             }
@@ -1920,12 +1990,7 @@ fn scan_pdf_full_text_bytes_py(
     source: &Bound<'_, PyBytes>,
     reading_order: bool,
 ) -> PyResult<(String, FullTextDiagnostics)> {
-    let options = ParseOptions {
-        keep_decoded_streams: false,
-        extract_text: true,
-        extract_cmaps: true,
-        ..ParseOptions::default()
-    };
+    let options = default_parse_options();
     let source = source.as_bytes();
     ensure_pdf_source_within_limit(source.len(), options.max_document_bytes)
         .map_err(PyValueError::new_err)?;
@@ -1983,17 +2048,17 @@ fn collect_page_dimensions(doc: &PdfDocument) -> Vec<PageDimensionData> {
         .collect()
 }
 
+fn default_parse_options() -> ParseOptions {
+    ParseOptions {
+        keep_decoded_streams: false,
+        extract_text: true,
+        extract_cmaps: true,
+        ..ParseOptions::default()
+    }
+}
+
 fn open_document(path: &str) -> PyResult<PdfDocument> {
-    PdfDocument::open(
-        path,
-        ParseOptions {
-            keep_decoded_streams: false,
-            extract_text: true,
-            extract_cmaps: true,
-            ..ParseOptions::default()
-        },
-    )
-    .map_err(to_py_err)
+    PdfDocument::open(path, default_parse_options()).map_err(to_py_err)
 }
 
 fn to_py_err(error: impl std::fmt::Display) -> PyErr {
@@ -2254,5 +2319,213 @@ mod tests {
     fn bytes_boundary_rejects_source_before_copy() {
         assert!(ensure_pdf_source_within_limit(9, 8).is_err());
         assert!(ensure_pdf_source_within_limit(8, 8).is_ok());
+    }
+
+    const DEJAVU_SUBSET_TTF: &[u8] =
+        include_bytes!("../../pdf-fast-core/tests/fixtures/DejaVuSans-subset.ttf");
+
+    fn build_pdf(objects: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let top = objects.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let mut offsets = std::collections::BTreeMap::new();
+        for (number, body) in objects {
+            offsets.insert(number, out.len());
+            out.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", top + 1).as_bytes());
+        for number in 0..=top {
+            if let Some(offset) = offsets.get(&number) {
+                out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+            } else {
+                out.extend_from_slice(b"0000000000 65535 f \n");
+            }
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                top + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn pdf_stream(dict: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
+    /// Two-page PDF: page 0 uses a Type0 `Identity-H` font embedding
+    /// `DejaVuSans-subset.ttf` with no `/ToUnicode` (GIDs 0x000C..0x000E = A, B, C
+    /// from its `cmap`); page 1 uses Standard-14 Helvetica.
+    fn type0_and_helvetica_pdf() -> Vec<u8> {
+        build_pdf(vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (
+                2,
+                b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+            ),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] \
+                  /Resources << /Font << /F0 7 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                4,
+                pdf_stream("", b"BT /F0 24 Tf 20 100 Td <000C000D000E> Tj ET"),
+            ),
+            (
+                5,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] \
+                  /Resources << /Font << /F1 11 0 R >> >> /Contents 6 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                6,
+                pdf_stream("", b"BT /F1 24 Tf 20 100 Td (Second page Helvetica) Tj ET"),
+            ),
+            (
+                7,
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /DejaVuSans \
+                  /Encoding /Identity-H /DescendantFonts [8 0 R] >>"
+                    .to_vec(),
+            ),
+            (
+                8,
+                b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans \
+                  /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                  /FontDescriptor 9 0 R /DW 684 /CIDToGIDMap /Identity >>"
+                    .to_vec(),
+            ),
+            (
+                9,
+                b"<< /Type /FontDescriptor /FontName /DejaVuSans /Flags 32 \
+                  /FontBBox [-1021 -463 1793 1232] /ItalicAngle 0 /Ascent 1556 \
+                  /Descent -492 /CapHeight 1493 /StemV 80 /FontFile2 10 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                10,
+                pdf_stream(
+                    &format!("/Length1 {}", DEJAVU_SUBSET_TTF.len()),
+                    DEJAVU_SUBSET_TTF,
+                ),
+            ),
+            (
+                11,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn from_bytes_and_open_produce_byte_identical_pngs() {
+        let pdf_bytes = type0_and_helvetica_pdf();
+        let tmp_path =
+            std::env::temp_dir().join(format!("pdf-fast-py-from-bytes-{}.pdf", std::process::id()));
+        std::fs::write(&tmp_path, &pdf_bytes).unwrap();
+        let path_str = tmp_path.to_str().unwrap();
+
+        let from_path =
+            pdf_fast_core::PdfDocument::open(path_str, super::default_parse_options()).unwrap();
+        let from_bytes =
+            pdf_fast_core::PdfDocument::from_bytes(pdf_bytes, super::default_parse_options())
+                .unwrap();
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(from_bytes.pages().len(), from_path.pages().len());
+        for page_index in 0..from_path.pages().len() {
+            let png_path = from_path.page_rasterized_png(page_index, 200.0).unwrap();
+            let png_bytes = from_bytes.page_rasterized_png(page_index, 200.0).unwrap();
+            assert!(
+                png_bytes
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")),
+                "page {page_index} must render to a valid PNG"
+            );
+            assert_eq!(png_bytes, png_path);
+
+            let interp_path = from_path
+                .page_rasterized_png_interpreted_checked(page_index, 200.0)
+                .unwrap();
+            let interp_bytes = from_bytes
+                .page_rasterized_png_interpreted_checked(page_index, 200.0)
+                .unwrap();
+            assert_eq!(interp_bytes, interp_path);
+        }
+    }
+
+    #[test]
+    fn per_page_diagnostics_sum_to_document_totals_and_isolate_type0() {
+        let doc = pdf_fast_core::PdfDocument::from_bytes(
+            type0_and_helvetica_pdf(),
+            super::default_parse_options(),
+        )
+        .unwrap();
+
+        let d0 = super::compute_page_text_diagnostics(&doc, 0).unwrap();
+        let d1 = super::compute_page_text_diagnostics(&doc, 1).unwrap();
+        assert!(super::compute_page_text_diagnostics(&doc, 2).is_err());
+
+        assert_eq!(d0.pages, 1);
+        assert!(d0.via_type0 >= 1, "page 0 should decode via Type0");
+        assert_eq!(d0.via_standard, 0);
+        assert_eq!(d0.via_to_unicode, 0);
+
+        assert_eq!(d1.pages, 1);
+        assert_eq!(
+            d1.via_type0, 0,
+            "page 1 (Helvetica) must not report via_type0"
+        );
+        assert!(
+            d1.via_standard >= 1,
+            "page 1 should decode via StandardImplicit"
+        );
+
+        let mut total = super::FullTextDiagnostics::default();
+        let mut buf = String::new();
+        for page in &doc.pages() {
+            super::emit_page_text(&doc, page, false, &mut buf, &mut total);
+            total.pages += 1;
+        }
+
+        let mut summed = d0.clone();
+        summed.merge(&d1);
+
+        assert_eq!(summed.pages, total.pages);
+        assert_eq!(summed.runs, total.runs);
+        assert_eq!(summed.chars, total.chars);
+        assert_eq!(summed.fallback_chars, total.fallback_chars);
+        assert_eq!(summed.via_to_unicode, total.via_to_unicode);
+        assert_eq!(summed.via_type0, total.via_type0);
+        assert_eq!(summed.via_differences, total.via_differences);
+        assert_eq!(summed.via_named, total.via_named);
+        assert_eq!(summed.via_standard, total.via_standard);
+        assert_eq!(summed.via_raw_byte, total.via_raw_byte);
+    }
+
+    #[test]
+    fn garbage_bytes_never_panic_and_error_on_page_access() {
+        for garbage in [
+            b"not a pdf".as_slice(),
+            b"\x00\xff\xfe\xfd".as_slice(),
+            b"%PDF-1.7\n1 0 obj\n<< /Broken".as_slice(),
+        ] {
+            let doc = pdf_fast_core::PdfDocument::from_bytes(
+                garbage.to_vec(),
+                super::default_parse_options(),
+            )
+            .unwrap();
+            assert!(doc.pages().is_empty());
+            assert!(super::compute_page_text_diagnostics(&doc, 0).is_err());
+            assert!(doc.page_rasterized_png(0, 200.0).is_err());
+        }
     }
 }

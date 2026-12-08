@@ -1,6 +1,6 @@
 [package]
 name = "xlsx-fast-core"
-version = "0.2.12"
+version = "0.2.13"
 edition.workspace = true
 authors.workspace = true
 description = "Excel XLSX, XLS and XLSB parser with shared JSON and Arrow output"
@@ -25,7 +25,7 @@ arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc"]
 
 [dependencies]
 anyhow = "1.0"
-calamine = { version = "=0.38.0", features = ["dates"] }
+calamine = { version = "=0.39.0", features = ["dates"] }
 cfb = "0.16"
 arrow-array = { workspace = true, optional = true }
 arrow-ipc = { workspace = true, optional = true }

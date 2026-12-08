@@ -1,6 +1,6 @@
 {
   "name": "xlsx-fast-node",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "Excel (.xlsx, .xls, .xlsb) parser with native Rust core",
   "main": "index.js",
   "types": "index.d.ts",

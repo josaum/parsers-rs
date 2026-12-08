@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "xlsx-fast"
-version = "0.2.12"
+version = "0.2.13"
 description = "Excel (.xlsx, .xls, .xlsb) parser powered by Rust"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }

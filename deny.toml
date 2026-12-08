@@ -12,9 +12,15 @@
 all-features = true
 
 [advisories]
-# No advisory is ignored. A finding is answered by upgrading the dependency.
-# A vulnerability, an unsound crate and an unmaintained crate all fail.
-ignore = []
+# A finding is answered by upgrading the dependency. A vulnerability, an
+# unsound crate and an unmaintained crate all fail. The one exception below has
+# no upgrade: remove it when the advisory is withdrawn or chrono leaves the graph.
+ignore = [
+  # chrono is flagged unmaintained, not vulnerable, and no fixed release
+  # exists. arrow, calamine and six workspace crates (docx, email, json,
+  # ooxml-archive, pptx and xlsx cores) depend on it. Accepted 2026-12-08.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no fixed release; required by arrow and calamine" },
+]
 # A version withdrawn from crates.io by its author fails as well.
 yanked = "deny"
 # Said out loud, though it is the default: an unmaintained crate fails wherever
