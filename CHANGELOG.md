@@ -4,6 +4,21 @@ Changes a consumer of the wheels, Node packages, crates or Flight servers
 can observe. Each release also has generated notes listing every pull
 request.
 
+## v2026.12.08
+
+`pdf_fast` 0.2.12. No other crate, wheel or Node package changes version.
+
+### Added
+
+- `PdfScanner.from_bytes(data)` opens a document from bytes with the same
+  options as `PdfScanner(path)`, so every scanner method (page count,
+  rendering, line boxes, text) works without writing the document to disk.
+- `PdfScanner.page_text_diagnostics(page)` returns the `FullTextDiagnostics`
+  counters for one page. They are computed by the same accumulator as the
+  document totals, so per-page counts sum to them, and a caller can find the
+  pages whose text was decoded without a Unicode map (for example a Type0
+  `Identity-H` font with no `/ToUnicode`) before deciding to OCR them.
+
 ## v2026.11.16
 
 Integrates the parser and crawler work with the current main branch. Existing

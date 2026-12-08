@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "pdf-fast-py"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "arrow",
