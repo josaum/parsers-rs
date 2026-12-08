@@ -6,7 +6,17 @@ request.
 
 ## v2026.12.08
 
-`pdf_fast` 0.2.12. No other crate, wheel or Node package changes version.
+`pdf_fast` 0.2.12 and `xlsx_fast` 0.2.13 (core, Python and Node). Every
+binary is rebuilt with patched dependencies.
+
+### Security
+
+- `calamine` 0.39.0 (RUSTSEC-2026-0628): crafted `.xls`, `.xlsb` and
+  `.ods` files no longer panic or allocate without bound. `xlsx_fast` moves to
+  0.2.13 because such files now return errors.
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and `url` 2.5.9
+  (RUSTSEC-2026-0592).
+- `pin-project-lite` 0.2.19 replaces 0.2.17, which its author yanked.
 
 ### Added
 
