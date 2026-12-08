@@ -6,7 +6,7 @@ request.
 
 ## v2026.12.08
 
-`pdf_fast` 0.2.12 and `xlsx_fast` 0.2.13 (core, Python and Node). Every
+`pdf_fast` 0.2.12 and `xlsx_fast` 0.2.13 (core, Python and Node for each). Every
 binary is rebuilt with patched dependencies.
 
 ### Security
