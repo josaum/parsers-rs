@@ -1,3 +1,13 @@
+"""High-performance native PDF parsing, text decoding, and page rasterization.
+
+Use ``PdfScanner(path)`` to open a PDF on disk once and reuse the parsed
+document across pages, or ``PdfScanner.from_bytes(data)`` to scan and
+rasterize PDFs directly from in-memory bytes without touching the filesystem.
+Call ``scanner.page_text_diagnostics(page_index)`` to inspect per-page
+decoding counters (``FullTextDiagnostics``) before deciding which pages to
+render via ``scanner.page_rasterized_png(page_index, dpi)``.
+"""
+
 import json
 
 from ._core import (
@@ -310,7 +320,14 @@ def parse_pdf_text(path, return_diagnostics: bool = False, reading_order: bool =
 def parse_pdf_text_bytes(
     source: bytes, return_diagnostics: bool = False, reading_order: bool = False
 ):
-    """Extract native PDF text directly from bytes without filesystem transport."""
+    """Extract native PDF text directly from bytes without filesystem transport.
+
+    Returns the extracted text by default, or ``(text, FullTextDiagnostics)``
+    with whole-document decoding counters when ``return_diagnostics=True``.
+    For per-page decoding counters or in-memory page rasterization without
+    writing to disk, construct ``PdfScanner.from_bytes(source)`` and call
+    ``page_text_diagnostics(page_index)`` or ``page_rasterized_png(page_index, dpi)``.
+    """
     text, diag = scan_pdf_full_text_bytes_py(source, reading_order)
     if return_diagnostics:
         return text, diag

@@ -8,10 +8,13 @@ service.
 
 ## Contract
 
-- **Input:** a PDF path plus explicit page, layout, table, DPI, or diagnostics
-  options for the selected operation.
-- **Output:** text/JSON projections, PNG page rasters, or explicit Arrow
-  `RecordBatch` data depending on the API.
+- **Input:** a PDF path (`PdfScanner(path)`, `parse_pdf_*`) or in-memory PDF
+  bytes (`PdfScanner.from_bytes(data)`, `parse_pdf_text_bytes(source)`), plus
+  explicit page, layout, table, DPI, or diagnostics options for the selected
+  operation.
+- **Output:** text/JSON projections, per-document or per-page decoding
+  diagnostics (`FullTextDiagnostics`, `PdfScanner.page_text_diagnostics`), PNG
+  page rasters, or explicit Arrow `RecordBatch` data depending on the API.
 - **Arrow boundary:** semantic runs, multimodal page data, and table/layout
   surfaces expose Arrow IPC or owned Arrow C Data/PyCapsule paths. Deprecated
   raw-pointer helpers require explicit release; new code should prefer the
