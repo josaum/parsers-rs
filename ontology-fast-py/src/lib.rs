@@ -1,11 +1,13 @@
 //! Bytes-only Python binding for the canonical RDF/Turtle ontology reader.
 //!
-//! Four functions, each a thin projection of `ontology-fast-core`:
-//! `parse_triples` for the frozen text contract, `parse_terms` for the lossless
-//! term view the app's MCP ontology surfaces rebuild their graphs from, `query`
-//! for the indexed `(subject, predicate, object)` lookup the routing core
-//! performs, and `prefixes` for the document's own declarations. Nothing here
-//! promotes assurance: parsing preserves structure, and the rows are unsigned.
+//! Thin projections of `ontology-fast-core`: `parse_triples` for the frozen text
+//! contract, `parse_terms` and `parse_terms_with_prefixes` for the lossless term
+//! view (with arena-interned `PyString` reuse), `parse_terms_batch` for parallel
+//! multi-document parsing, `FrozenGraph` / `parse_frozen_graph` /
+//! `parse_frozen_graphs` for Rust-indexed SPO/POS queries, `query` for the
+//! routing core's `(subject, predicate, object)` lookup, and `prefixes` for the
+//! document's own declarations. Nothing here promotes assurance: parsing
+//! preserves structure, and the rows are unsigned.
 //!
 //! Every parse runs with the GIL released: the input is an immutable `bytes`
 //! object borrowed for the call, and the core touches no Python state, so other
@@ -17,14 +19,18 @@
 //! `ontology-fast-core`, where a Rust test can reach it; this crate links as a
 //! Python extension and holds only the conversion to and from Python objects.
 
+use std::collections::BTreeMap;
+
 use ontology_fast_core::{
-    declared_prefixes, parse_turtle, parse_turtle_terms, OntologyError, OntologyLimits, TermView,
+    declared_prefixes, parse_frozen_graph as core_parse_frozen_graph, parse_frozen_graphs_parallel,
+    parse_turtle, parse_turtle_compact, parse_turtle_compact_parallel, CompactObject,
+    CompactTriple, FrozenGraph as CoreFrozenGraph, OntologyError, OntologyLimits, StringArena,
 };
 use pyo3::{
     create_exception,
     exceptions::PyValueError,
     prelude::*,
-    types::{PyBytes, PyDict, PyList, PyTuple},
+    types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple},
 };
 
 create_exception!(
@@ -64,15 +70,240 @@ fn ontology_error(py: Python<'_>, error: &OntologyError) -> PyErr {
     raised
 }
 
-/// One `parse_terms` row: `(subject, predicate, object, kind, datatype, language)`.
-type TermRow<'a> = (
-    &'a str,
+/// Convert interned `CompactTriple` rows into Python 6-tuples, allocating each
+/// unique `PyString` in `arena` once and sharing references across every triple.
+fn compact_to_py_terms(
+    py: Python<'_>,
+    arena: &StringArena,
+    triples: &[CompactTriple],
+) -> PyResult<Py<PyList>> {
+    let py_strings: Vec<Py<PyAny>> = arena
+        .strings()
+        .iter()
+        .map(|s| PyString::new(py, s).into_any().unbind())
+        .collect();
+    let empty = PyString::new(py, "").into_any().unbind();
+    let k_iri = PyString::new(py, "iri").into_any().unbind();
+    let k_blank = PyString::new(py, "blank").into_any().unbind();
+    let k_literal = PyString::new(py, "literal").into_any().unbind();
+    let none = py.None();
+
+    let get = |id: u32| -> Py<PyAny> {
+        py_strings
+            .get(id as usize)
+            .map_or_else(|| empty.clone_ref(py), |obj| obj.clone_ref(py))
+    };
+
+    let mut rows: Vec<Py<PyTuple>> = Vec::with_capacity(triples.len());
+    for triple in triples {
+        let (object, kind, datatype, language) = match triple.object {
+            CompactObject::Iri(id) => (
+                get(id),
+                k_iri.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+            ),
+            CompactObject::Blank(id) => (
+                get(id),
+                k_blank.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+            ),
+            CompactObject::Literal {
+                value,
+                datatype,
+                language,
+            } => (
+                get(value),
+                k_literal.clone_ref(py),
+                datatype.map_or_else(|| none.clone_ref(py), get),
+                language.map_or_else(|| none.clone_ref(py), get),
+            ),
+        };
+        rows.push(
+            PyTuple::new(
+                py,
+                [
+                    get(triple.subject),
+                    get(triple.predicate),
+                    object,
+                    kind,
+                    datatype,
+                    language,
+                ],
+            )?
+            .unbind(),
+        );
+    }
+    Ok(PyList::new(py, rows)?.unbind())
+}
+
+fn prefixes_to_py_dict(
+    py: Python<'_>,
+    declared: &BTreeMap<String, String>,
+) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    for (prefix, namespace) in declared {
+        dict.set_item(prefix, namespace)?;
+    }
+    Ok(dict.unbind())
+}
+
+/// One `(value, kind, datatype, language)` object tuple returned by `FrozenGraph`.
+type ObjectRow<'a> = (&'a str, &'static str, Option<&'a str>, Option<&'a str>);
+
+/// One `(term, value, kind, datatype, language)` pair tuple returned by `FrozenGraph`.
+type PairObjectRow<'a> = (
     &'a str,
     &'a str,
     &'static str,
     Option<&'a str>,
     Option<&'a str>,
 );
+
+fn compact_object_fields(arena: &StringArena, object: CompactObject) -> ObjectRow<'_> {
+    match object {
+        CompactObject::Iri(id) => (arena.resolve(id), "iri", None, None),
+        CompactObject::Blank(id) => (arena.resolve(id), "blank", None, None),
+        CompactObject::Literal {
+            value,
+            datatype,
+            language,
+        } => (
+            arena.resolve(value),
+            "literal",
+            datatype.map(|id| arena.resolve(id)),
+            language.map(|id| arena.resolve(id)),
+        ),
+    }
+}
+
+fn collect_py_bytes<'py>(sources: &Bound<'py, PySequence>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    let len = sources.len()?;
+    let mut borrowed = Vec::with_capacity(len);
+    for item in sources.try_iter()? {
+        let item = item?;
+        let bytes = item.cast_into::<PyBytes>()?;
+        borrowed.push(bytes);
+    }
+    Ok(borrowed)
+}
+
+/// Immutable, interned, SPO/POS-indexed RDF graph held in Rust memory.
+#[pyclass(frozen, module = "ontology_fast")]
+#[derive(Debug)]
+struct FrozenGraph {
+    inner: CoreFrozenGraph,
+}
+
+#[pymethods]
+impl FrozenGraph {
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Declared prefix table captured in the same parse pass.
+    fn prefixes(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        prefixes_to_py_dict(py, self.inner.prefixes())
+    }
+
+    /// Object 4-tuples `(value, kind, datatype, language)` for `(subject, predicate, ?)`.
+    fn objects(&self, py: Python<'_>, subject: &str, predicate: &str) -> PyResult<Py<PyList>> {
+        let arena = self.inner.arena();
+        let rows: Vec<ObjectRow<'_>> = self
+            .inner
+            .objects(subject, predicate)
+            .into_iter()
+            .map(|obj| compact_object_fields(arena, obj))
+            .collect();
+        Ok(PyList::new(py, rows)?.unbind())
+    }
+
+    /// `(predicate, value, kind, datatype, language)` 5-tuples for `(subject, ?, ?)`.
+    fn predicate_objects(&self, py: Python<'_>, subject: &str) -> PyResult<Py<PyList>> {
+        let arena = self.inner.arena();
+        let triples = self.inner.triples();
+        let rows: Vec<PairObjectRow<'_>> = self
+            .inner
+            .by_subject(subject)
+            .iter()
+            .map(|&ord| {
+                let t = triples[ord as usize];
+                let (val, kind, dt, lang) = compact_object_fields(arena, t.object);
+                (arena.resolve(t.predicate), val, kind, dt, lang)
+            })
+            .collect();
+        Ok(PyList::new(py, rows)?.unbind())
+    }
+
+    /// Subject strings matching `(?, predicate, object)` (or all subjects with `predicate` when `object` is `None`).
+    #[pyo3(signature = (predicate, object=None, *, kind="iri", datatype=None, language=None))]
+    fn subjects(
+        &self,
+        py: Python<'_>,
+        predicate: &str,
+        object: Option<&str>,
+        kind: &str,
+        datatype: Option<&str>,
+        language: Option<&str>,
+    ) -> PyResult<Py<PyList>> {
+        let arena = self.inner.arena();
+        let rows: Vec<&str> = match object {
+            Some(obj) => self
+                .inner
+                .subjects_for_object(predicate, obj, kind, datatype, language)
+                .into_iter()
+                .map(|sid| arena.resolve(sid))
+                .collect(),
+            None => {
+                let triples = self.inner.triples();
+                self.inner
+                    .by_predicate(predicate)
+                    .iter()
+                    .map(|&ord| arena.resolve(triples[ord as usize].subject))
+                    .collect()
+            }
+        };
+        Ok(PyList::new(py, rows)?.unbind())
+    }
+
+    /// `(subject, value, kind, datatype, language)` 5-tuples for `(?, predicate, ?)`.
+    fn subject_objects(&self, py: Python<'_>, predicate: &str) -> PyResult<Py<PyList>> {
+        let arena = self.inner.arena();
+        let triples = self.inner.triples();
+        let rows: Vec<PairObjectRow<'_>> = self
+            .inner
+            .by_predicate(predicate)
+            .iter()
+            .map(|&ord| {
+                let t = triples[ord as usize];
+                let (val, kind, dt, lang) = compact_object_fields(arena, t.object);
+                (arena.resolve(t.subject), val, kind, dt, lang)
+            })
+            .collect();
+        Ok(PyList::new(py, rows)?.unbind())
+    }
+
+    /// True if the exact `(subject, predicate, object)` triple is in this graph.
+    #[pyo3(signature = (subject, predicate, object, *, kind="iri", datatype=None, language=None))]
+    fn contains(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        kind: &str,
+        datatype: Option<&str>,
+        language: Option<&str>,
+    ) -> bool {
+        self.inner
+            .contains_triple(subject, predicate, object, kind, datatype, language)
+    }
+
+    /// Materialize every triple as interned 6-tuples `(subject, predicate, object, kind, datatype, language)`.
+    fn to_terms(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        compact_to_py_terms(py, self.inner.arena(), self.inner.triples())
+    }
+}
 
 /// Return every triple as a `(subject, predicate, object)` text tuple.
 ///
@@ -137,38 +368,92 @@ fn parse_terms(
 ) -> PyResult<Py<PyList>> {
     let limits = OntologyLimits::with_overrides(max_source_bytes, max_statements);
     let bytes = source.as_bytes();
-    let triples = py
-        .detach(|| parse_turtle_terms(bytes, limits))
+    let compact = py
+        .detach(|| parse_turtle_compact(bytes, limits))
         .map_err(|error| ontology_error(py, &error))?;
+    compact_to_py_terms(py, &compact.arena, &compact.triples)
+}
 
-    let rows: Vec<TermRow<'_>> = triples
-        .iter()
-        .map(|triple| {
-            let (object, kind, datatype, language) = match &triple.object {
-                TermView::Iri(iri) => (iri.as_str(), "iri", None, None),
-                TermView::Blank(label) => (label.as_str(), "blank", None, None),
-                TermView::Literal {
-                    value,
-                    datatype,
-                    language,
-                } => (
-                    value.as_str(),
-                    "literal",
-                    datatype.as_deref(),
-                    language.as_deref(),
-                ),
-            };
-            (
-                triple.subject.as_str(),
-                triple.predicate.as_str(),
-                object,
-                kind,
-                datatype,
-                language,
-            )
-        })
-        .collect();
-    Ok(PyList::new(py, rows)?.unbind())
+/// Return both the lossless term view and declared prefixes from a single Turtle parse.
+#[pyfunction]
+#[pyo3(signature = (source, *, max_source_bytes=None, max_statements=None))]
+fn parse_terms_with_prefixes(
+    py: Python<'_>,
+    source: &Bound<'_, PyBytes>,
+    max_source_bytes: Option<usize>,
+    max_statements: Option<usize>,
+) -> PyResult<(Py<PyList>, Py<PyDict>)> {
+    let limits = OntologyLimits::with_overrides(max_source_bytes, max_statements);
+    let bytes = source.as_bytes();
+    let compact = py
+        .detach(|| parse_turtle_compact(bytes, limits))
+        .map_err(|error| ontology_error(py, &error))?;
+    let rows = compact_to_py_terms(py, &compact.arena, &compact.triples)?;
+    let pfx = prefixes_to_py_dict(py, &compact.prefixes)?;
+    Ok((rows, pfx))
+}
+
+/// Parse a sequence of Turtle documents concurrently in Rust, returning
+/// `[(terms, prefixes), ...]` in exact input order.
+#[pyfunction]
+#[pyo3(signature = (sources, *, max_source_bytes=None, max_statements=None))]
+fn parse_terms_batch(
+    py: Python<'_>,
+    sources: &Bound<'_, PySequence>,
+    max_source_bytes: Option<usize>,
+    max_statements: Option<usize>,
+) -> PyResult<Py<PyList>> {
+    let limits = OntologyLimits::with_overrides(max_source_bytes, max_statements);
+    let borrowed = collect_py_bytes(sources)?;
+    let slices: Vec<&[u8]> = borrowed.iter().map(|b| b.as_bytes()).collect();
+    let parsed = py
+        .detach(|| parse_turtle_compact_parallel(&slices, limits))
+        .map_err(|error| ontology_error(py, &error))?;
+    let mut out: Vec<(Py<PyList>, Py<PyDict>)> = Vec::with_capacity(parsed.len());
+    for compact in &parsed {
+        let rows = compact_to_py_terms(py, &compact.arena, &compact.triples)?;
+        let pfx = prefixes_to_py_dict(py, &compact.prefixes)?;
+        out.push((rows, pfx));
+    }
+    Ok(PyList::new(py, out)?.unbind())
+}
+
+/// Parse one Turtle document into an immutable Rust-backed [`FrozenGraph`].
+#[pyfunction]
+#[pyo3(signature = (source, *, max_source_bytes=None, max_statements=None))]
+fn parse_frozen_graph(
+    py: Python<'_>,
+    source: &Bound<'_, PyBytes>,
+    max_source_bytes: Option<usize>,
+    max_statements: Option<usize>,
+) -> PyResult<FrozenGraph> {
+    let limits = OntologyLimits::with_overrides(max_source_bytes, max_statements);
+    let bytes = source.as_bytes();
+    let inner = py
+        .detach(|| core_parse_frozen_graph(bytes, limits))
+        .map_err(|error| ontology_error(py, &error))?;
+    Ok(FrozenGraph { inner })
+}
+
+/// Parse a sequence of Turtle documents concurrently into Rust-backed [`FrozenGraph`] instances.
+#[pyfunction]
+#[pyo3(signature = (sources, *, max_source_bytes=None, max_statements=None))]
+fn parse_frozen_graphs(
+    py: Python<'_>,
+    sources: &Bound<'_, PySequence>,
+    max_source_bytes: Option<usize>,
+    max_statements: Option<usize>,
+) -> PyResult<Vec<FrozenGraph>> {
+    let limits = OntologyLimits::with_overrides(max_source_bytes, max_statements);
+    let borrowed = collect_py_bytes(sources)?;
+    let slices: Vec<&[u8]> = borrowed.iter().map(|b| b.as_bytes()).collect();
+    let graphs = py
+        .detach(|| parse_frozen_graphs_parallel(&slices, limits))
+        .map_err(|error| ontology_error(py, &error))?;
+    Ok(graphs
+        .into_iter()
+        .map(|inner| FrozenGraph { inner })
+        .collect())
 }
 
 /// Return the document's own prefix declarations as `{prefix: namespace}`.
@@ -267,8 +552,13 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "OntologyResourceError",
         py.get_type::<OntologyResourceError>(),
     )?;
+    module.add_class::<FrozenGraph>()?;
     module.add_function(wrap_pyfunction!(parse_triples, module)?)?;
     module.add_function(wrap_pyfunction!(parse_terms, module)?)?;
+    module.add_function(wrap_pyfunction!(parse_terms_with_prefixes, module)?)?;
+    module.add_function(wrap_pyfunction!(parse_terms_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(parse_frozen_graph, module)?)?;
+    module.add_function(wrap_pyfunction!(parse_frozen_graphs, module)?)?;
     module.add_function(wrap_pyfunction!(prefixes, module)?)?;
     module.add_function(wrap_pyfunction!(query, module)?)?;
     Ok(())

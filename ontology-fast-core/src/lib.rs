@@ -52,6 +52,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, RandomState};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use oxttl::TurtleParser;
@@ -69,6 +70,9 @@ pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 /// explicitly therefore reads as a simple literal here while rdflib keeps the
 /// datatype: a recorded contract difference, not a parse failure.
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+
+/// The RDF `langString` datatype IRI (RDF 1.1/1.2 Concepts §3.3).
+const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
 /// Deepest nesting of brackets one document may use.
 ///
@@ -180,6 +184,316 @@ pub const TERM_BYTES_FLOOR: usize = 256 * 1024 * 1024;
 /// views deduplicate, so the peak depends on how much of that text is
 /// distinct (see the README for measured peaks at the ceiling).
 pub const TERM_BYTES_PER_SOURCE_BYTE: usize = 64;
+
+/// Safe, zero-duplicate string interner backed by a randomized hash index.
+///
+/// Each distinct string is allocated once in `strings` and referenced by a
+/// `u32` id. Lookups take `&str` with zero allocation on hit and stay
+/// HashDoS-resistant through [`RandomState`].
+#[derive(Clone, Debug, Default)]
+pub struct StringArena {
+    strings: Vec<String>,
+    numbers: Numbers<RandomState>,
+}
+
+impl StringArena {
+    /// Pre-allocate capacity for an expected number of distinct strings.
+    #[must_use]
+    pub fn with_capacity(unique_strings: usize) -> Self {
+        let cap = unique_strings.min(1 << 20);
+        Self {
+            strings: Vec::with_capacity(cap),
+            numbers: Numbers::with_capacity(cap),
+        }
+    }
+
+    /// Every interned string in assignment order.
+    #[must_use]
+    pub fn strings(&self) -> &[String] {
+        &self.strings
+    }
+
+    /// Resolve a `u32` id previously returned by [`Self::intern`].
+    #[must_use]
+    pub fn resolve(&self, id: u32) -> &str {
+        self.strings.get(id as usize).map_or("", String::as_str)
+    }
+
+    /// Look up `value` without allocating or inserting.
+    #[must_use]
+    pub fn get(&self, value: &str) -> Option<u32> {
+        let strings = &self.strings;
+        self.numbers.find(value, |id| {
+            strings.get(id as usize).map(String::as_str) == Some(value)
+        })
+    }
+
+    /// Intern `value`, returning its stable `u32` id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OntologyError::ResourceLimit`] if the number of distinct
+    /// strings exhausts `u32` ordinals.
+    pub fn intern(&mut self, value: &str) -> Result<u32, OntologyError> {
+        let strings = &self.strings;
+        let (id, new) = self.numbers.number(value, |id| {
+            strings.get(id as usize).map(String::as_str) == Some(value)
+        })?;
+        if new {
+            self.strings.push(value.to_owned());
+        }
+        Ok(id)
+    }
+}
+
+/// Interned object term referencing [`StringArena`] ids.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CompactObject {
+    /// Full IRI string id.
+    Iri(u32),
+    /// Document-scoped `_:d<scope>b<n>` blank node label id.
+    Blank(u32),
+    /// Literal with lexical value id and optional datatype or lowercased language tag id.
+    Literal {
+        /// Lexical form id.
+        value: u32,
+        /// Datatype IRI id for typed literals; `None` for simple and language-tagged literals.
+        datatype: Option<u32>,
+        /// Lowercased language tag id; `None` otherwise.
+        language: Option<u32>,
+    },
+}
+
+/// One deduplicated triple stored as interned `u32` ids.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CompactTriple {
+    /// Subject IRI or `_:d<scope>b<n>` blank node id.
+    pub subject: u32,
+    /// Full predicate IRI id.
+    pub predicate: u32,
+    /// Object term.
+    pub object: CompactObject,
+}
+
+/// Arena-interned lossless parse output without secondary SPO/POS indexes.
+///
+/// Useful when a caller only needs one pass over the distinct triples and
+/// declared prefixes while reusing each interned string across occurrences.
+#[derive(Clone, Debug)]
+pub struct CompactTerms {
+    /// Interned string table referenced by [`CompactTriple`] ids.
+    pub arena: StringArena,
+    /// Distinct triples in source order.
+    pub triples: Vec<CompactTriple>,
+    /// Document's declared prefixes captured in the same parse pass.
+    pub prefixes: BTreeMap<String, String>,
+}
+
+/// Single-pass parsed, interned, and SPO/POS-indexed RDF graph held in Rust memory.
+#[derive(Clone, Debug)]
+pub struct FrozenGraph {
+    arena: StringArena,
+    triples: Vec<CompactTriple>,
+    prefixes: BTreeMap<String, String>,
+    by_subject: HashMap<u32, Vec<u32>>,
+    by_predicate: HashMap<u32, Vec<u32>>,
+}
+
+impl FrozenGraph {
+    /// Number of distinct triples in the graph.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.triples.len()
+    }
+
+    /// True when the graph holds no triples.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.triples.is_empty()
+    }
+
+    /// Interned string table referenced by [`CompactTriple`] ids.
+    #[must_use]
+    pub fn arena(&self) -> &StringArena {
+        &self.arena
+    }
+
+    /// Distinct triples in source order.
+    #[must_use]
+    pub fn triples(&self) -> &[CompactTriple] {
+        &self.triples
+    }
+
+    /// Document's declared prefixes captured in the same parse pass.
+    #[must_use]
+    pub fn prefixes(&self) -> &BTreeMap<String, String> {
+        &self.prefixes
+    }
+
+    /// Triple ordinals whose subject is `subject`.
+    #[must_use]
+    pub fn by_subject(&self, subject: &str) -> &[u32] {
+        let Some(sid) = self.arena.get(subject) else {
+            return &[];
+        };
+        self.by_subject.get(&sid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Triple ordinals whose predicate is `predicate`.
+    #[must_use]
+    pub fn by_predicate(&self, predicate: &str) -> &[u32] {
+        let Some(pid) = self.arena.get(predicate) else {
+            return &[];
+        };
+        self.by_predicate.get(&pid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Object terms matching `(subject, predicate, ?)`.
+    #[must_use]
+    pub fn objects(&self, subject: &str, predicate: &str) -> Vec<CompactObject> {
+        let (Some(sid), Some(pid)) = (self.arena.get(subject), self.arena.get(predicate)) else {
+            return Vec::new();
+        };
+        let Some(ordinals) = self.by_subject.get(&sid) else {
+            return Vec::new();
+        };
+        ordinals
+            .iter()
+            .filter_map(|&ord| {
+                let triple = self.triples[ord as usize];
+                (triple.predicate == pid).then_some(triple.object)
+            })
+            .collect()
+    }
+
+    /// Subject ids matching `(?, predicate, object)`.
+    #[must_use]
+    pub fn subjects_for_object(
+        &self,
+        predicate: &str,
+        object: &str,
+        kind: &str,
+        datatype: Option<&str>,
+        language: Option<&str>,
+    ) -> Vec<u32> {
+        let (Some(pid), Some(target)) = (
+            self.arena.get(predicate),
+            self.lookup_object(object, kind, datatype, language),
+        ) else {
+            return Vec::new();
+        };
+        let Some(ordinals) = self.by_predicate.get(&pid) else {
+            return Vec::new();
+        };
+        ordinals
+            .iter()
+            .filter_map(|&ord| {
+                let triple = self.triples[ord as usize];
+                (triple.object == target).then_some(triple.subject)
+            })
+            .collect()
+    }
+
+    /// True if the exact `(subject, predicate, object)` triple is present.
+    #[must_use]
+    pub fn contains_triple(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        kind: &str,
+        datatype: Option<&str>,
+        language: Option<&str>,
+    ) -> bool {
+        let (Some(sid), Some(pid), Some(target)) = (
+            self.arena.get(subject),
+            self.arena.get(predicate),
+            self.lookup_object(object, kind, datatype, language),
+        ) else {
+            return false;
+        };
+        let Some(ordinals) = self.by_subject.get(&sid) else {
+            return false;
+        };
+        ordinals.iter().any(|&ord| {
+            let triple = self.triples[ord as usize];
+            triple.predicate == pid && triple.object == target
+        })
+    }
+
+    fn lookup_object(
+        &self,
+        object: &str,
+        kind: &str,
+        datatype: Option<&str>,
+        language: Option<&str>,
+    ) -> Option<CompactObject> {
+        let oid = self.arena.get(object)?;
+        let non_empty_lang = language.filter(|l| !l.is_empty());
+        match kind {
+            "iri" => {
+                if datatype.is_some() || non_empty_lang.is_some() {
+                    return None;
+                }
+                Some(CompactObject::Iri(oid))
+            }
+            "blank" | "bnode" => {
+                if datatype.is_some() || non_empty_lang.is_some() {
+                    return None;
+                }
+                Some(CompactObject::Blank(oid))
+            }
+            "literal" => {
+                if let Some(l) = non_empty_lang {
+                    if datatype.is_some_and(|d| d != RDF_LANG_STRING) {
+                        return None;
+                    }
+                    let lang_id = self.arena.get(&l.to_ascii_lowercase())?;
+                    return Some(CompactObject::Literal {
+                        value: oid,
+                        datatype: None,
+                        language: Some(lang_id),
+                    });
+                }
+                let dt = match datatype {
+                    Some(d) if d != XSD_STRING => Some(self.arena.get(d)?),
+                    _ => None,
+                };
+                Some(CompactObject::Literal {
+                    value: oid,
+                    datatype: dt,
+                    language: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Materialize owned [`TripleTerms`] rows in source order.
+    #[must_use]
+    pub fn to_triple_terms(&self) -> Vec<TripleTerms> {
+        self.triples
+            .iter()
+            .map(|triple| TripleTerms {
+                subject: self.arena.resolve(triple.subject).to_owned(),
+                predicate: self.arena.resolve(triple.predicate).to_owned(),
+                object: match triple.object {
+                    CompactObject::Iri(id) => TermView::Iri(self.arena.resolve(id).to_owned()),
+                    CompactObject::Blank(id) => TermView::Blank(self.arena.resolve(id).to_owned()),
+                    CompactObject::Literal {
+                        value,
+                        datatype,
+                        language,
+                    } => TermView::Literal {
+                        value: self.arena.resolve(value).to_owned(),
+                        datatype: datatype.map(|id| self.arena.resolve(id).to_owned()),
+                        language: language.map(|id| self.arena.resolve(id).to_owned()),
+                    },
+                },
+            })
+            .collect()
+    }
+}
 
 /// Fail-closed resource budget for one parse.
 #[derive(Clone, Copy, Debug)]
@@ -632,14 +946,9 @@ pub fn parse_turtle(
     })
 }
 
-/// Parse Turtle bytes into the lossless term view under explicit limits.
+/// Parse Turtle bytes into an interned [`CompactTerms`] and declared prefixes in one pass.
 ///
-/// Where [`parse_turtle`] renders the routing core's text contract, this view
-/// keeps what the contract erases — full IRIs and literal typing — so an app
-/// surface can rebuild its current graph term for term instead of re-parsing
-/// with a second reader. Triples are deduplicated and kept in source order,
-/// exactly as in [`parse_turtle`]. Language tags are lowercased, matching the
-/// normalization the app's previous reader (rdflib) applies on construction.
+/// Enforces the exact same limits and refusals as [`parse_turtle_terms`].
 ///
 /// # Errors
 ///
@@ -650,10 +959,178 @@ pub fn parse_turtle(
 /// [`OntologyError::NamedGraph`] when a quad names a graph,
 /// [`OntologyError::TripleTerm`] for an RDF 1.2 triple term, and
 /// [`OntologyError::BaseDirection`] for a literal carrying a base direction.
-pub fn parse_turtle_terms(
+pub fn parse_turtle_compact(
     source: &[u8],
     limits: OntologyLimits,
-) -> Result<Vec<TripleTerms>, OntologyError> {
+) -> Result<CompactTerms, OntologyError> {
+    let mut arena = StringArena::default();
+    let mut triples: Vec<CompactTriple> = Vec::new();
+    let mut seen: HashSet<CompactTriple> = HashSet::new();
+    let term_budget = term_byte_budget(source.len());
+    let prefixes = read_default_graph(source, limits, Some(term_budget), |quad, blank_labels| {
+        let subject = match &quad.subject {
+            NamedOrBlankNode::NamedNode(node) => arena.intern(node.as_str())?,
+            NamedOrBlankNode::BlankNode(node) => {
+                blank_labels.label_id(node.as_str(), &mut arena)?
+            }
+        };
+        let predicate = arena.intern(quad.predicate.as_str())?;
+        let object = compact_object_view(&quad.object, blank_labels, &mut arena)?;
+        let candidate = CompactTriple {
+            subject,
+            predicate,
+            object,
+        };
+        if seen.insert(candidate) {
+            enforce_statement_budget(seen.len(), limits)?;
+            triples.push(candidate);
+        }
+        Ok(())
+    })?;
+    Ok(CompactTerms {
+        arena,
+        triples,
+        prefixes,
+    })
+}
+
+/// Parse Turtle bytes into an interned, SPO/POS-indexed [`FrozenGraph`] in one pass.
+///
+/// Captures both the lossless term view and the document's declared prefix table
+/// without running a second Turtle parse.
+///
+/// # Errors
+///
+/// Same refusal semantics as [`parse_turtle_terms`].
+pub fn parse_frozen_graph(
+    source: &[u8],
+    limits: OntologyLimits,
+) -> Result<FrozenGraph, OntologyError> {
+    let CompactTerms {
+        arena,
+        triples,
+        prefixes,
+    } = parse_turtle_compact(source, limits)?;
+    let mut by_subject: HashMap<u32, Vec<u32>> = HashMap::with_capacity(triples.len() / 4);
+    let mut by_predicate: HashMap<u32, Vec<u32>> = HashMap::with_capacity(64);
+    for (raw_ord, triple) in triples.iter().enumerate() {
+        let ord = u32::try_from(raw_ord).map_err(|_| OntologyError::ResourceLimit {
+            resource: "index_ordinals",
+            limit: u32::MAX as usize,
+            observed: triples.len(),
+        })?;
+        by_subject.entry(triple.subject).or_default().push(ord);
+        by_predicate.entry(triple.predicate).or_default().push(ord);
+    }
+    Ok(FrozenGraph {
+        arena,
+        triples,
+        prefixes,
+        by_subject,
+        by_predicate,
+    })
+}
+
+/// Schedule `sources` largest-first across scoped worker threads, returning
+/// results in exact input order and preserving the first refusal in input order.
+fn parse_parallel_lpt<T: Send>(
+    sources: &[&[u8]],
+    parse_one: impl Fn(&[u8]) -> Result<T, OntologyError> + Sync,
+) -> Result<Vec<T>, OntologyError> {
+    if sources.len() <= 1 {
+        return sources.iter().map(|src| parse_one(src)).collect();
+    }
+    let mut order: Vec<usize> = (0..sources.len()).collect();
+    order.sort_unstable_by(|&a, &b| sources[b].len().cmp(&sources[a].len()));
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(sources.len());
+    let cursor = AtomicUsize::new(0);
+    let mut slots: Vec<Option<Result<T, OntologyError>>> =
+        (0..sources.len()).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let order_ref = &order;
+                let cursor_ref = &cursor;
+                let parse_ref = &parse_one;
+                scope.spawn(move || {
+                    let mut local: Vec<(usize, Result<T, OntologyError>)> = Vec::new();
+                    loop {
+                        let pos = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= order_ref.len() {
+                            break;
+                        }
+                        let idx = order_ref[pos];
+                        local.push((idx, parse_ref(sources[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(chunk) = handle.join() {
+                for (idx, res) in chunk {
+                    slots[idx] = Some(res);
+                }
+            }
+        }
+    });
+
+    let mut out = Vec::with_capacity(sources.len());
+    for slot in slots {
+        match slot {
+            Some(Ok(item)) => out.push(item),
+            Some(Err(err)) => return Err(err),
+            None => {
+                return Err(OntologyError::Syntax(
+                    "parallel parse worker panicked".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse multiple Turtle documents concurrently into compact interned terms,
+/// returning one [`CompactTerms`] per input in exact input order.
+///
+/// # Errors
+///
+/// Returns the first refusal in input order if any document fails.
+pub fn parse_turtle_compact_parallel(
+    sources: &[&[u8]],
+    limits: OntologyLimits,
+) -> Result<Vec<CompactTerms>, OntologyError> {
+    parse_parallel_lpt(sources, |src| parse_turtle_compact(src, limits))
+}
+
+/// Parse multiple Turtle documents concurrently into [`FrozenGraph`] instances,
+/// returning one graph per input in exact input order.
+///
+/// # Errors
+///
+/// Returns the first refusal in input order if any document fails.
+pub fn parse_frozen_graphs_parallel(
+    sources: &[&[u8]],
+    limits: OntologyLimits,
+) -> Result<Vec<FrozenGraph>, OntologyError> {
+    parse_parallel_lpt(sources, |src| parse_frozen_graph(src, limits))
+}
+
+/// Parse Turtle bytes into the lossless term view and declared prefixes in one pass.
+///
+/// # Errors
+///
+/// Same refusal semantics as [`parse_turtle_terms`].
+pub fn parse_turtle_terms_with_prefixes(
+    source: &[u8],
+    limits: OntologyLimits,
+) -> Result<(Vec<TripleTerms>, BTreeMap<String, String>), OntologyError> {
     // Deduplication compares six numbers per statement instead of the
     // statement's text: each distinct string is numbered once, and the one
     // copy kept of it is the one in the row that first used it.
@@ -661,7 +1138,7 @@ pub fn parse_turtle_terms(
     let mut strings: RowStrings = RowStrings::default();
     let mut seen: HashSet<[u32; 6]> = HashSet::new();
     let term_budget = term_byte_budget(source.len());
-    read_default_graph(source, limits, Some(term_budget), |quad, blank_labels| {
+    let prefixes = read_default_graph(source, limits, Some(term_budget), |quad, blank_labels| {
         let subject = match &quad.subject {
             NamedOrBlankNode::NamedNode(node) => node.as_str(),
             NamedOrBlankNode::BlankNode(node) => blank_labels.label(node.as_str()),
@@ -685,7 +1162,32 @@ pub fn parse_turtle_terms(
         }
         Ok(())
     })?;
-    Ok(triples)
+    Ok((triples, prefixes))
+}
+
+/// Parse Turtle bytes into the lossless term view under explicit limits.
+///
+/// Where [`parse_turtle`] renders the routing core's text contract, this view
+/// keeps what the contract erases — full IRIs and literal typing — so an app
+/// surface can rebuild its current graph term for term instead of re-parsing
+/// with a second reader. Triples are deduplicated and kept in source order,
+/// exactly as in [`parse_turtle`]. Language tags are lowercased, matching the
+/// normalization the app's previous reader (rdflib) applies on construction.
+///
+/// # Errors
+///
+/// Returns [`OntologyError::Syntax`] for malformed Turtle or non-UTF-8 input,
+/// [`OntologyError::ResourceLimit`] when a budget, [`MAX_NESTING_DEPTH`],
+/// [`MAX_TRIPLE_TERM_DEPTH`] or the expanded-text allowance
+/// ([`TERM_BYTES_PER_SOURCE_BYTE`]) is exceeded,
+/// [`OntologyError::NamedGraph`] when a quad names a graph,
+/// [`OntologyError::TripleTerm`] for an RDF 1.2 triple term, and
+/// [`OntologyError::BaseDirection`] for a literal carrying a base direction.
+pub fn parse_turtle_terms(
+    source: &[u8],
+    limits: OntologyLimits,
+) -> Result<Vec<TripleTerms>, OntologyError> {
+    parse_turtle_terms_with_prefixes(source, limits).map(|(triples, _)| triples)
 }
 
 /// Return the prefix table the document itself declares.
@@ -727,11 +1229,11 @@ pub fn declared_prefixes(
 ///
 /// `term_budget` is the expanded term text the document may ask for, for a
 /// caller that keeps terms; `None` counts nothing.
-fn read_default_graph(
-    source: &[u8],
+fn read_default_graph<'a>(
+    source: &'a [u8],
     limits: OntologyLimits,
     term_budget: Option<usize>,
-    mut visit: impl FnMut(&Quad, &mut BlankLabels) -> Result<(), OntologyError>,
+    mut visit: impl FnMut(&Quad, &mut BlankLabels<'a>) -> Result<(), OntologyError>,
 ) -> Result<BTreeMap<String, String>, OntologyError> {
     if source.len() > limits.max_source_bytes {
         return Err(OntologyError::ResourceLimit {
@@ -1001,7 +1503,7 @@ enum TermKind {
 /// test's hasher produces) the walk is linear per lookup and numbering `n`
 /// distinct keys costs `n * (n - 1) / 2` comparisons: quadratic, and left so
 /// rather than restructured.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Numbers<S = RandomState> {
     state: S,
     /// The latest number assigned under each hash.
@@ -1013,7 +1515,34 @@ struct Numbers<S = RandomState> {
 /// "No number": the end of a chain in [`Numbers`]. Never assigned.
 const NO_NUMBER: u32 = u32::MAX;
 
+impl Numbers<RandomState> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            state: RandomState::new(),
+            latest: HashMap::with_capacity(cap),
+            earlier: Vec::with_capacity(cap),
+        }
+    }
+}
+
 impl<S: BuildHasher> Numbers<S> {
+    /// Look up `key` without inserting.
+    fn find(&self, key: impl Hash, is_key: impl Fn(u32) -> bool) -> Option<u32> {
+        let hash = self.state.hash_one(key);
+        let mut candidate = self.latest.get(&hash).copied().unwrap_or(NO_NUMBER);
+        while candidate != NO_NUMBER {
+            if is_key(candidate) {
+                return Some(candidate);
+            }
+            candidate = self
+                .earlier
+                .get(candidate as usize)
+                .copied()
+                .unwrap_or(NO_NUMBER);
+        }
+        None
+    }
+
     /// The number of `key`, and whether this call assigned it.
     ///
     /// `is_key(n)` answers whether number `n` was assigned to this same key.
@@ -1333,8 +1862,60 @@ impl<'a> Abbreviator<'a> {
     }
 }
 
+/// Intern an object-position term into `arena`, refusing what the view cannot carry.
+fn compact_object_view(
+    term: &Term,
+    blank_labels: &mut BlankLabels<'_>,
+    arena: &mut StringArena,
+) -> Result<CompactObject, OntologyError> {
+    match term {
+        Term::NamedNode(node) => Ok(CompactObject::Iri(arena.intern(node.as_str())?)),
+        Term::BlankNode(node) => Ok(CompactObject::Blank(
+            blank_labels.label_id(node.as_str(), arena)?,
+        )),
+        Term::Literal(literal) => compact_literal_view(literal, arena),
+        Term::Triple(_) => Err(OntologyError::TripleTerm { position: "object" }),
+    }
+}
+
+/// Intern a literal with the typing the routing text contract erases.
+fn compact_literal_view(
+    literal: &oxrdf::Literal,
+    arena: &mut StringArena,
+) -> Result<CompactObject, OntologyError> {
+    if literal.direction().is_some() {
+        return Err(OntologyError::BaseDirection { position: "object" });
+    }
+    let value = arena.intern(literal.value())?;
+    if let Some(language) = literal.language() {
+        let lowered = language.to_ascii_lowercase();
+        let lang_id = arena.intern(&lowered)?;
+        return Ok(CompactObject::Literal {
+            value,
+            datatype: None,
+            // Lowercased for parity with rdflib, which normalizes a language
+            // tag to lowercase on construction.
+            language: Some(lang_id),
+        });
+    }
+    let datatype = literal.datatype().as_str();
+    if datatype == XSD_STRING {
+        return Ok(CompactObject::Literal {
+            value,
+            datatype: None,
+            language: None,
+        });
+    }
+    let dt_id = arena.intern(datatype)?;
+    Ok(CompactObject::Literal {
+        value,
+        datatype: Some(dt_id),
+        language: None,
+    })
+}
+
 /// Render an object-position term, refusing what the view cannot carry.
-fn object_view(term: &Term, blank_labels: &mut BlankLabels) -> Result<TermView, OntologyError> {
+fn object_view(term: &Term, blank_labels: &mut BlankLabels<'_>) -> Result<TermView, OntologyError> {
     match term {
         Term::NamedNode(node) => Ok(TermView::Iri(node.as_str().to_owned())),
         Term::BlankNode(node) => Ok(TermView::Blank(
@@ -1443,27 +2024,49 @@ pub fn abbreviate(iri: &str, prefixes: &BTreeMap<String, String>) -> String {
 /// normative RDF" — so refusing them (see [`OntologyError::TripleTerm`]) is
 /// conformant rather than a gap.
 #[derive(Debug)]
-struct BlankLabels {
-    scope: u64,
+struct BlankLabels<'a> {
+    source: &'a [u8],
+    scope: Option<u64>,
     labels: HashMap<String, String>,
+    label_ids: HashMap<String, u32>,
 }
 
-impl BlankLabels {
-    fn for_document(source: &[u8]) -> Self {
+impl<'a> BlankLabels<'a> {
+    fn for_document(source: &'a [u8]) -> Self {
         Self {
-            scope: fnv1a_64(source),
+            source,
+            scope: None,
             labels: HashMap::new(),
+            label_ids: HashMap::new(),
         }
+    }
+
+    fn scope(&mut self) -> u64 {
+        let source = self.source;
+        *self.scope.get_or_insert_with(|| fnv1a_64(source))
     }
 
     /// The label for the parser's blank node identifier `id`.
     fn label(&mut self, id: &str) -> &str {
         if !self.labels.contains_key(id) {
-            let label = format!("_:d{:016x}b{}", self.scope, self.labels.len());
+            let scope = self.scope();
+            let label = format!("_:d{:016x}b{}", scope, self.labels.len());
             self.labels.insert(id.to_owned(), label);
         }
         // Present by now; the empty fallback is unreachable.
         self.labels.get(id).map_or("", String::as_str)
+    }
+
+    /// The interned arena id for the parser's blank node identifier `id`.
+    fn label_id(&mut self, id: &str, arena: &mut StringArena) -> Result<u32, OntologyError> {
+        if let Some(&arena_id) = self.label_ids.get(id) {
+            return Ok(arena_id);
+        }
+        let scope = self.scope();
+        let label = format!("_:d{:016x}b{}", scope, self.label_ids.len());
+        let arena_id = arena.intern(&label)?;
+        self.label_ids.insert(id.to_owned(), arena_id);
+        Ok(arena_id)
     }
 }
 
@@ -2068,5 +2671,142 @@ mod tests {
             first_nesting_past(two.as_bytes(), 3, 1),
             Some(Nesting::TripleTerms)
         );
+    }
+
+    #[test]
+    fn string_arena_interns_grows_and_resolves_without_duplicates() {
+        let mut arena = StringArena::with_capacity(2);
+        let mut ids = Vec::new();
+        for i in 0..200 {
+            let s = format!("https://example.org/ns#Item{i}");
+            let first = arena.intern(&s).expect("intern");
+            let second = arena.intern(&s).expect("re-intern");
+            assert_eq!(first, second);
+            ids.push((first, s));
+        }
+        assert_eq!(arena.strings().len(), 200);
+        for (id, s) in &ids {
+            assert_eq!(arena.get(s), Some(*id));
+            assert_eq!(arena.resolve(*id), s.as_str());
+        }
+        assert_eq!(arena.get("https://example.org/ns#Missing"), None);
+    }
+
+    #[test]
+    fn single_pass_terms_with_prefixes_matches_separate_calls() {
+        let doc = b"@prefix ex: <https://example.org/ns#> .\n\
+                    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                    ex:ROAS a ex:Metric ;\n\
+                      ex:label \"Return\"@EN ;\n\
+                      ex:since \"2026-09-16\"^^xsd:date ;\n\
+                      ex:owner [ ex:name \"revops\" ] .\n";
+        let (terms, prefixes) =
+            parse_turtle_terms_with_prefixes(doc, OntologyLimits::default()).expect("single pass");
+        assert_eq!(
+            terms,
+            parse_turtle_terms(doc, OntologyLimits::default()).expect("terms")
+        );
+        assert_eq!(
+            prefixes,
+            declared_prefixes(doc, OntologyLimits::default()).expect("prefixes")
+        );
+    }
+
+    #[test]
+    fn frozen_graph_indexes_queries_and_rejects_conflicting_metadata() {
+        let doc = b"@prefix ex: <https://example.org/ns#> .\n\
+                    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                    ex:ROAS a ex:Metric ;\n\
+                      ex:label \"Return\"@EN ;\n\
+                      ex:since \"2026-09-16\"^^xsd:date ;\n\
+                      ex:note \"plain\" ;\n\
+                      ex:owner [ ex:name \"revops\" ] .\n";
+        let g = parse_frozen_graph(doc, OntologyLimits::default()).expect("frozen graph");
+        assert_eq!(g.len(), 6);
+        assert!(!g.is_empty());
+        assert_eq!(
+            g.prefixes().get("ex").map(String::as_str),
+            Some("https://example.org/ns#")
+        );
+        assert_eq!(
+            g.to_triple_terms(),
+            parse_turtle_terms(doc, OntologyLimits::default()).expect("terms")
+        );
+
+        let roas = "https://example.org/ns#ROAS";
+        let metric = "https://example.org/ns#Metric";
+        let label = "https://example.org/ns#label";
+        assert!(g.contains_triple(roas, RDF_TYPE, metric, "iri", None, None));
+        assert!(!g.contains_triple(roas, RDF_TYPE, metric, "literal", None, None));
+        assert!(!g.contains_triple(roas, RDF_TYPE, metric, "iri", Some(XSD_STRING), None));
+        assert!(!g.contains_triple(roas, RDF_TYPE, metric, "iri", None, Some("en")));
+        assert!(g.contains_triple(
+            roas,
+            label,
+            "Return",
+            "literal",
+            Some(RDF_LANG_STRING),
+            Some("EN"),
+        ));
+        assert!(!g.contains_triple(
+            roas,
+            label,
+            "Return",
+            "literal",
+            Some("http://www.w3.org/2001/XMLSchema#integer"),
+            Some("en"),
+        ));
+        assert!(g.contains_triple(
+            roas,
+            "https://example.org/ns#since",
+            "2026-09-16",
+            "literal",
+            Some("http://www.w3.org/2001/XMLSchema#date"),
+            None,
+        ));
+        assert!(g.contains_triple(
+            roas,
+            "https://example.org/ns#note",
+            "plain",
+            "literal",
+            Some(XSD_STRING),
+            None,
+        ));
+
+        let objs = g.objects(roas, RDF_TYPE);
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            objs[0],
+            CompactObject::Iri(g.arena().get(metric).expect("metric id"))
+        );
+
+        let subjs = g.subjects_for_object(RDF_TYPE, metric, "iri", None, None);
+        assert_eq!(subjs.len(), 1);
+        assert_eq!(g.arena().resolve(subjs[0]), roas);
+    }
+
+    #[test]
+    fn parallel_parse_preserves_order_and_first_error() {
+        let d0 = b"@prefix ex: <urn:ex:> .\nex:a ex:p \"0\" .\n";
+        let d1 = b"@prefix ex: <urn:ex:> .\nex:b ex:p \"1\" ;\n  ex:q \"2\" .\n";
+        let d2 = b"@prefix ex: <urn:ex:> .\nex:c ex:p \"3\" .\n";
+        let graphs = parse_frozen_graphs_parallel(&[d0, d1, d2], OntologyLimits::default())
+            .expect("parallel ok");
+        assert_eq!(graphs.len(), 3);
+        assert_eq!(graphs[0].len(), 1);
+        assert_eq!(graphs[1].len(), 2);
+        assert_eq!(graphs[2].len(), 1);
+        assert!(graphs[0].contains_triple("urn:ex:a", "urn:ex:p", "0", "literal", None, None));
+        assert!(graphs[2].contains_triple("urn:ex:c", "urn:ex:p", "3", "literal", None, None));
+
+        let bad = b"<urn:s> <urn:p> .\n";
+        let err = parse_frozen_graphs_parallel(&[d0, bad, d2], OntologyLimits::default())
+            .expect_err("must fail on bad doc");
+        assert_eq!(err.code(), "syntax");
+
+        let compact = parse_turtle_compact_parallel(&[d0, d1], OntologyLimits::default())
+            .expect("compact parallel ok");
+        assert_eq!(compact[0].triples.len(), 1);
+        assert_eq!(compact[1].triples.len(), 2);
     }
 }

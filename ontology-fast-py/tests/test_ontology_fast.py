@@ -200,8 +200,67 @@ def test_the_wheel_ships_type_information_that_matches_the_module() -> None:
     functions = {
         name for name in ontology_fast.__all__ if inspect.isfunction(getattr(ontology_fast, name))
     }
-    assert functions == {"parse_triples", "parse_terms", "prefixes", "query"}
+    assert functions == {
+        "parse_triples",
+        "parse_terms",
+        "parse_terms_with_prefixes",
+        "parse_terms_batch",
+        "parse_frozen_graph",
+        "parse_frozen_graphs",
+        "prefixes",
+        "query",
+    }
     for name in functions:
         function = getattr(ontology_fast, name)
         annotated = set(function.__annotations__)
         assert annotated == set(inspect.signature(function).parameters) | {"return"}, name
+
+
+def test_parse_terms_with_prefixes_and_batch_match_single_calls() -> None:
+    rows, pfx = ontology_fast.parse_terms_with_prefixes(DOC)
+    assert rows == ontology_fast.parse_terms(DOC)
+    assert pfx == ontology_fast.prefixes(DOC)
+
+    second = b'@prefix ex: <urn:ex:> .\nex:s ex:p "v" .\n'
+    batch = ontology_fast.parse_terms_batch([DOC, second])
+    assert batch == [(rows, pfx), ontology_fast.parse_terms_with_prefixes(second)]
+
+
+def test_frozen_graph_queries_parallel_parse_and_refusals() -> None:
+    graph = ontology_fast.parse_frozen_graph(DOC)
+    assert len(graph) == 6
+    assert graph.prefixes() == ontology_fast.prefixes(DOC)
+    assert graph.to_terms() == ontology_fast.parse_terms(DOC)
+
+    rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+    roas = f"{NS}ROAS"
+    metric = f"{NS}Metric"
+    assert graph.contains(roas, rdf_type, metric)
+    assert not graph.contains(roas, rdf_type, metric, kind="literal")
+    assert not graph.contains(roas, rdf_type, metric, language="en")
+    assert not graph.contains(
+        roas,
+        f"{NS}label",
+        "Return",
+        kind="literal",
+        datatype="http://www.w3.org/2001/XMLSchema#integer",
+        language="en",
+    )
+    assert graph.objects(roas, rdf_type) == [(metric, "iri", None, None)]
+    assert graph.subjects(rdf_type, metric) == [roas]
+    assert len(graph.predicate_objects(roas)) == 5
+    assert graph.subject_objects(rdf_type) == [(roas, metric, "iri", None, None)]
+
+    graphs = ontology_fast.parse_frozen_graphs([DOC, DOC])
+    assert [len(g) for g in graphs] == [6, 6]
+
+    for fn in (ontology_fast.parse_terms_with_prefixes, ontology_fast.parse_frozen_graph):
+        with pytest.raises(OntologySyntaxError):
+            fn(b"<urn:s> <urn:p> .\n")
+        with pytest.raises(OntologyResourceError):
+            fn(DOC, max_source_bytes=len(DOC) - 1)
+    for fn in (ontology_fast.parse_terms_batch, ontology_fast.parse_frozen_graphs):
+        with pytest.raises(OntologySyntaxError):
+            fn([DOC, b"<urn:s> <urn:p> .\n"])
+        with pytest.raises(OntologyResourceError):
+            fn([DOC], max_source_bytes=len(DOC) - 1)
