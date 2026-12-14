@@ -7,8 +7,11 @@ table.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from ontology_fast import _native
 
+FrozenGraph = _native.FrozenGraph
 OntologyContractError = _native.OntologyContractError
 OntologySyntaxError = _native.OntologySyntaxError
 OntologyResourceError = _native.OntologyResourceError
@@ -72,6 +75,64 @@ def parse_terms(
     )
 
 
+def parse_terms_with_prefixes(
+    source: bytes,
+    *,
+    max_source_bytes: int | None = None,
+    max_statements: int | None = None,
+) -> tuple[list[tuple[str, str, str, str, str | None, str | None]], dict[str, str]]:
+    """Return both ``parse_terms`` rows and ``prefixes`` from one Turtle parse."""
+    return _native.parse_terms_with_prefixes(
+        source,
+        max_source_bytes=max_source_bytes,
+        max_statements=max_statements,
+    )
+
+
+def parse_terms_batch(
+    sources: Sequence[bytes],
+    *,
+    max_source_bytes: int | None = None,
+    max_statements: int | None = None,
+) -> list[
+    tuple[list[tuple[str, str, str, str, str | None, str | None]], dict[str, str]]
+]:
+    """Parse multiple Turtle documents concurrently in Rust, preserving input order."""
+    return _native.parse_terms_batch(
+        list(sources),
+        max_source_bytes=max_source_bytes,
+        max_statements=max_statements,
+    )
+
+
+def parse_frozen_graph(
+    source: bytes,
+    *,
+    max_source_bytes: int | None = None,
+    max_statements: int | None = None,
+) -> FrozenGraph:
+    """Parse one Turtle document into an immutable Rust-backed ``FrozenGraph``."""
+    return _native.parse_frozen_graph(
+        source,
+        max_source_bytes=max_source_bytes,
+        max_statements=max_statements,
+    )
+
+
+def parse_frozen_graphs(
+    sources: Sequence[bytes],
+    *,
+    max_source_bytes: int | None = None,
+    max_statements: int | None = None,
+) -> list[FrozenGraph]:
+    """Parse multiple Turtle documents concurrently into ``FrozenGraph`` instances."""
+    return _native.parse_frozen_graphs(
+        list(sources),
+        max_source_bytes=max_source_bytes,
+        max_statements=max_statements,
+    )
+
+
 def prefixes(source: bytes, *, max_source_bytes: int | None = None) -> dict[str, str]:
     """Return the document's own prefix declarations.
 
@@ -107,10 +168,15 @@ def query(
 
 
 __all__ = [
+    "FrozenGraph",
     "OntologyContractError",
     "OntologyResourceError",
     "OntologySyntaxError",
+    "parse_frozen_graph",
+    "parse_frozen_graphs",
     "parse_terms",
+    "parse_terms_batch",
+    "parse_terms_with_prefixes",
     "parse_triples",
     "prefixes",
     "query",

@@ -4,6 +4,25 @@ Changes a consumer of the wheels, Node packages, crates or Flight servers
 can observe. Each release also has generated notes listing every pull
 request.
 
+## v2026.12.14
+
+`ontology_fast` 0.1.8 (core and Python binding) plus hosted `macos-latest` ARM64
+release runners (replacing the offline self-hosted `macstudio` runner so
+`v2026.12.08` changes publish cleanly alongside `ontology_fast` 0.1.8).
+
+### Added
+
+- `ontology-fast-core`: `StringArena` (HashDoS-safe zero-duplicate interner),
+  `CompactObject`, `CompactTriple`, `CompactTerms`, `FrozenGraph` (SPO/POS
+  indexed Rust graph), `parse_turtle_compact`, `parse_turtle_terms_with_prefixes`,
+  `parse_frozen_graph`, and LPT-scheduled parallel `parse_turtle_compact_parallel`
+  / `parse_frozen_graphs_parallel`, plus lazy blank-node FNV-1a hashing. All
+  entry points enforce the existing `source_bytes`, `nesting_depth`,
+  `triple_term_depth`, `term_bytes`, and `statements` budgets.
+- `ontology-fast-py`: arena-interned `PyString` reuse inside `parse_terms`, plus
+  `parse_terms_with_prefixes`, zero-copy parallel `parse_terms_batch`,
+  `FrozenGraph`, `parse_frozen_graph`, and `parse_frozen_graphs`.
+
 ## v2026.12.08
 
 `pdf_fast` 0.2.12 and `xlsx_fast` 0.2.13 (core, Python and Node for each). Every
